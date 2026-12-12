@@ -15,7 +15,7 @@ Unlike bulk CSV imports, the Jumia workflow uses individual Windows keyboard eve
 - Configurable typing speed, defaulting to 70 WPM.
 - Start in an already-open blank workbook or launch a new Excel instance.
 - Foreground-window safety checks and an F8 stop control.
-- Automatic verification and resumable checkpoints every 25 rows.
+- Immediate row verification, up to two keyboard-only repairs of mismatched cells, and resumable checkpoints every 25 rows.
 - Excel formulas for prices, discounts, ratings, reviews and savings.
 - Descriptive statistics, category summaries and a chart.
 - Local execution without an AI API, subscription or dataset upload.
@@ -90,6 +90,8 @@ Close the partial workbook **without saving unverified changes**. Do not delete 
 ```bash
 python jumia_bot.py jumia.csv --resume --wpm 70
 ```
+
+During entry, the bot temporarily disables available Excel AutoCorrect and AutoComplete settings, checks each row, and retypes only mismatched cells up to twice at the configured typing speed. Original settings are restored on normal or handled exit. Checkpoint verification remains strict.
 
 The bot checks the SHA-256 fingerprint of the CSV and verifies the saved rows before continuing. Rows entered since the last saved checkpoint will be retyped. Keep the original CSV unchanged. If analysis was interrupted, resume from the saved raw-data checkpoint without saving partial analytical edits.
 
@@ -205,7 +207,7 @@ The Jumia tests cover CSV parsing, rate conversion, literal text, control-charac
 | Excel is not in the foreground | Close without saving unverified changes and resume; allow more focus-wait time |
 | Active workbook rejected | Open a new unsaved workbook with one blank worksheet |
 | Partial workbook is locked | Close the previously opened workbook before resuming |
-| Raw verification fails | Stop, inspect the mismatch, and test a small sample before retrying |
+| Raw verification fails | Read the exact cell address, expected value and actual value printed in the terminal; after two failed keyboard retries, close without saving and resume |
 | CSV fingerprint differs | Use the original unchanged CSV or a new output path |
 | pywin32 missing | Run the installation command again |
 
