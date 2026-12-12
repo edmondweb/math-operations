@@ -3,9 +3,11 @@ Requires Windows desktop Excel 2021/365 and pywin32. No network services.
 """
 import argparse
 import csv
+import hashlib
 import os
 import time
 from pathlib import Path
+from keyboard_entry import Keyboard, DEFAULT_WPM, character_interval, control_formula, cell_text
 
 HEADERS = ("Product ID", "Product Name", "Brand", "Current Price",
            "Original Price", "Discount", "Rating", "Reviews", "Stock Status",
@@ -26,24 +28,6 @@ def read_data(path):
         if len(row) != len(HEADERS) or any(len(v) > 32767 or "\x00" in v for v in row):
             raise ValueError(f"Invalid CSV record {i}")
     return rows
-
-def keyboard_safe(row):
-    # Excel's clipboard parser handles plain TSV reliably; route complex
-    # cells to literal COM entry, preserving embedded quotes and newlines.
-    return not any(any(c in v for c in '\t\r\n"') or
-                   v.startswith(("=", "+", "-", "@", "'")) or
-                   v != v.strip() for v in row)
-
-def entry_batches(rows, size, keyboard):
-    start = 0
-    while start < len(rows):
-        use_keys = keyboard and keyboard_safe(rows[start])
-        end = start + 1
-        while end < len(rows) and end-start < size and (
-                keyboard and keyboard_safe(rows[end])) == use_keys:
-            end += 1
-        yield start+1, rows[start:end], use_keys
-        start = end
 
 def raw_equal(actual, expected):
     return actual is not None and tuple(tuple("" if v is None else v for v in row)
@@ -68,65 +52,60 @@ def formulas(row=2):
         f'=NOT(ISNUMBER(P{row}))',
     )
 
-def clipboard_text(value):
-    import win32clipboard as clip
-    import win32con
-    for attempt in range(10):
-        try:
-            clip.OpenClipboard()
-        except Exception:
-            if attempt == 9:
-                raise
-            time.sleep(.05)
-        else:
-            break
-    try:
-        clip.EmptyClipboard()
-        clip.SetClipboardData(win32con.CF_UNICODETEXT, value)
-    finally:
-        clip.CloseClipboard()
+def verify_rows(sheet, rows, first=1):
+    target = sheet.Range(sheet.Cells(first, 1), sheet.Cells(first+len(rows)-1, 11))
+    if not raw_equal(target.Value2, rows):
+        raise RuntimeError(f"Raw verification failed at rows {first}–{first+len(rows)-1}. "
+                           "Analysis has not started. Resume from the last saved checkpoint.")
+    # Only explicitly generated control-character formulas are permitted.
+    if target.HasFormula != False:
+        expected = {(i, j): control_formula(v)
+                    for i, row in enumerate(rows, first)
+                    for j, v in enumerate(row, 1) if control_formula(v)}
+        if not expected:
+            raise RuntimeError("Unexpected formula in raw input")
+        for i, row in enumerate(rows, first):
+            row_range = sheet.Range(sheet.Cells(i, 1), sheet.Cells(i, 11))
+            if row_range.HasFormula == False:
+                if any((i,j) in expected for j in range(1,12)):
+                    raise RuntimeError("Control-character formula missing")
+                continue
+            for j in range(1,12):
+                cell = sheet.Cells(i,j)
+                formula = expected.get((i,j))
+                if bool(cell.HasFormula) != bool(formula):
+                    raise RuntimeError(f"Unexpected raw formula at row {i}, column {j}")
+                if formula and str(cell.Formula) != formula:
+                    raise RuntimeError(f"Control formula differs at row {i}, column {j}")
 
-def verify_range(target, expected):
-    if not raw_equal(target.Value2, expected) or target.HasFormula != False:
-        raise RuntimeError("Raw data verification failed; stopped before analysis. "
-                           "Do not use this partial workbook. Retry with --entry rows.")
-
-def enter_data(app, sheet, rows, entry, batch_size, delay):
-    import win32gui
-    import win32process
+def enter_data(app, book, sheet, progress, rows, completed, wpm, checkpoint_every, focus_wait):
+    # COM prepares formatting/navigation, never writes raw cell values.
     sheet.Activate()
-    sheet.Range(sheet.Cells(1, 1), sheet.Cells(len(rows), 11)).NumberFormat = "@"
-    keyboard_rows = 0
-    direct_rows = 0
-    for first, batch, use_keys in entry_batches(rows, batch_size, entry == "keyboard"):
-        target = sheet.Range(sheet.Cells(first, 1), sheet.Cells(first+len(batch)-1, 11))
-        sheet.Cells(first, 1).Select()
-        if use_keys:
-            # Confirm Excel is in the foreground before sending a keystroke.
-            app_pid = win32process.GetWindowThreadProcessId(int(app.Hwnd))[1]
-            foreground_pid = win32process.GetWindowThreadProcessId(win32gui.GetForegroundWindow())[1]
-            if app_pid != foreground_pid:
-                raise RuntimeError("Excel lost keyboard focus. Restart and keep Excel in front.")
-            clipboard_text("\r\n".join("\t".join(row) for row in batch))
-            app.SendKeys("^v", True)
-            # Excel clipboard paste can finish after SendKeys returns.
-            for _ in range(50):
-                if raw_equal(target.Value2, batch):
-                    break
-                time.sleep(.1)
-            keyboard_rows += len(batch)
-        else:
-            # Apostrophe forces literal text, including formula-looking values.
-            target.Value2 = tuple(tuple("'" + value if value else "" for value in row)
-                                  for row in batch)
-            direct_rows += len(batch)
-        verify_range(target, batch)
-        if first == 1 or first // 500 != (first+len(batch)) // 500 or first+len(batch)-1 == len(rows):
-            print(f"Entered and checked {first+len(batch)-1:,}/{len(rows):,} rows", flush=True)
-        time.sleep(delay)
-    verify_range(sheet.Range(sheet.Cells(1, 1), sheet.Cells(len(rows), 11)), rows)
-    print(f"Entry complete: {keyboard_rows:,} keyboard rows; {direct_rows:,} direct rows. "
-          "Starting Excel formulas.", flush=True)
+    app.EnableAutoComplete = False
+    if completed < len(rows):
+        sheet.Range(sheet.Cells(completed+1, 1), sheet.Cells(len(rows), 11)).NumberFormat = "@"
+        for i, row in enumerate(rows[completed:], completed+1):
+            for j, value in enumerate(row, 1):
+                if control_formula(value):
+                    sheet.Cells(i,j).NumberFormat = "General"
+    keyboard = Keyboard(app.Hwnd, wpm)
+    if completed < len(rows):
+        sheet.Cells(completed+1, 1).Select()
+        print(f"Switch to the Excel window within {focus_wait:g} seconds. "
+              "Hold F8 to stop safely at the last saved checkpoint.", flush=True)
+        time.sleep(focus_wait)
+    for i in range(completed+1, len(rows)+1):
+        keyboard.check()
+        sheet.Cells(i, 1).Select()
+        keyboard.type_row(rows[i-1])
+        if i % checkpoint_every == 0 or i == len(rows):
+            verify_rows(sheet, rows[completed:i], completed+1)
+            progress.Range("B2").Value2 = i
+            book.Save()
+            completed = i
+            print(f"Verified and saved {i:,}/{len(rows):,} rows (including header)", flush=True)
+    verify_rows(sheet, rows)
+    print("All raw entries verified. Starting mathematical operations.", flush=True)
 
 def header_style(sheet, address):
     r = sheet.Range(address)
@@ -250,33 +229,67 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("csv", type=Path, help="Path to the original jumia.csv")
     parser.add_argument("--output", type=Path, default=Path("jumia_analysis.xlsx"))
-    parser.add_argument("--entry", choices=("keyboard","rows"), default="keyboard",
-                        help="Keyboard clipboard paste, or visible direct Excel row batches")
-    parser.add_argument("--focus-wait", type=float, default=5, help="Seconds to switch focus to Excel")
-    parser.add_argument("--batch-size", type=int, default=25)
-    parser.add_argument("--delay", type=float, default=.12, help="Seconds between batches")
+    parser.add_argument("--wpm", type=float, default=DEFAULT_WPM)
+    parser.add_argument("--focus-wait", type=float, default=10)
+    parser.add_argument("--checkpoint-every", type=int, default=25)
+    parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
-    if not 1 <= args.batch_size <= 1000 or not 0 <= args.delay <= 60 or not 0 <= args.focus_wait <= 60:
-        parser.error("Batch size must be 1..1000 and delay 0..60")
+    if not 1 <= args.wpm <= 300 or not 1 <= args.checkpoint_every <= 1000 or not 0 <= args.focus_wait <= 60:
+        parser.error("WPM must be 1..300, checkpoint rows 1..1000, focus wait 0..60")
     if args.output.suffix.lower() != ".xlsx" or args.output.exists():
         parser.error("Choose a new .xlsx output path; existing files are never overwritten")
     rows = read_data(args.csv)
     if os.name != "nt":
         parser.error("Windows desktop Excel is required for live entry")
     import win32com.client
+    output = args.output.resolve()
+    partial = output.with_name(output.stem + ".partial.xlsx")
+    digest = hashlib.sha256(args.csv.read_bytes()).hexdigest()
+    if partial.exists() != args.resume:
+        parser.error("Use --resume for an existing partial workbook; otherwise choose a new output path")
     app = win32com.client.DispatchEx("Excel.Application")
     app.Visible = True
-    book = app.Workbooks.Add()
-    data = book.Worksheets(1)
-    data.Name = "Jumia Data"
-    print(f"Loaded {len(rows)-1:,} listings. Keep the new Excel window in front "
-          "during keyboard entry. Ctrl+C in the terminal stops the workflow.", flush=True)
-    if args.entry == "keyboard":
-        time.sleep(args.focus_wait)
-    enter_data(app, data, rows, args.entry, args.batch_size, args.delay)
-    analyze(app, book, data, rows)
-    book.SaveAs(str(args.output.resolve()), FileFormat=51)
-    print(f"Saved {args.output.resolve()}", flush=True)
+    if args.resume:
+        book = app.Workbooks.Open(str(partial), UpdateLinks=0, ReadOnly=False)
+        if book.ReadOnly:
+            raise RuntimeError("Close the previous partial workbook before resuming")
+        data = book.Worksheets("Jumia Data")
+        progress = book.Worksheets("Bot Progress")
+        if progress.Range("B1").Value2 != digest:
+            raise RuntimeError("CSV has changed; cannot resume")
+        completed = int(progress.Range("B2").Value2)
+        if not 0 <= completed <= len(rows):
+            raise RuntimeError("Invalid checkpoint")
+        if completed:
+            verify_rows(data, rows[:completed])
+    else:
+        book = app.Workbooks.Add()
+        data = book.Worksheets(1)
+        data.Name = "Jumia Data"
+        progress = book.Worksheets.Add(After=data)
+        progress.Name = "Bot Progress"
+        progress.Range("A1:B2").Value2 = (("CSV SHA256", digest), ("Verified rows", 0))
+        data.Activate()
+        progress.Visible = 0
+        completed = 0
+        book.SaveAs(str(partial), FileFormat=51)
+    remaining = rows[completed:]
+    keys = sum(len(cell_text(v))+1 for row in remaining for v in row)
+    print(f"{len(remaining):,} rows remaining; {args.wpm:g} WPM. "
+          f"Keystroke-only estimate: {keys*character_interval(args.wpm)/3600:.1f} hours, "
+          "plus Excel and checkpoint overhead.", flush=True)
+    try:
+        enter_data(app, book, data, progress, rows, completed, args.wpm,
+                   args.checkpoint_every, args.focus_wait)
+        analyze(app, book, data, rows)
+        if output.exists():
+            raise RuntimeError("Output now exists; refusing to overwrite it")
+        book.SaveAs(str(output), FileFormat=51)
+        print(f"Saved {output}. The checkpoint copy remains at {partial}.", flush=True)
+    except (KeyboardInterrupt, RuntimeError) as error:
+        print(f"Stopped: {error}. Close the partial workbook WITHOUT saving any "
+              "unverified changes, then rerun with --resume.", flush=True)
+        raise SystemExit(1) from error
 
 if __name__ == "__main__":
     main()
