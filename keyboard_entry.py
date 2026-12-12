@@ -94,6 +94,7 @@ class Keyboard:
     def type_row(self, row):
         for index, value in enumerate(row):
             if value:
+                self.key(0x71)  # F2 explicitly enters in-cell edit mode.
                 self.type_text(cell_text(value))
             else:
                 self.key(0x2E)  # Delete an existing cell on resumed rows.
