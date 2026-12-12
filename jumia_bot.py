@@ -241,6 +241,9 @@ def analyze(app, book, data, rows):
     app.Calculate()
     if summary.Range("B2").Value2 != last-1:
         raise RuntimeError("Summary listing count does not reconcile with the CSV")
+    if category.Range(f"B2:B{len(categories)+1}").Value2 and sum(
+            value[0] for value in category.Range(f"B2:B{len(categories)+1}").Value2) != last-1:
+        raise RuntimeError("Category counts do not reconcile with the CSV")
     summary.Activate()
 
 def main():
@@ -249,10 +252,11 @@ def main():
     parser.add_argument("--output", type=Path, default=Path("jumia_analysis.xlsx"))
     parser.add_argument("--entry", choices=("keyboard","rows"), default="keyboard",
                         help="Keyboard clipboard paste, or visible direct Excel row batches")
+    parser.add_argument("--focus-wait", type=float, default=5, help="Seconds to switch focus to Excel")
     parser.add_argument("--batch-size", type=int, default=25)
     parser.add_argument("--delay", type=float, default=.12, help="Seconds between batches")
     args = parser.parse_args()
-    if not 1 <= args.batch_size <= 1000 or not 0 <= args.delay <= 60:
+    if not 1 <= args.batch_size <= 1000 or not 0 <= args.delay <= 60 or not 0 <= args.focus_wait <= 60:
         parser.error("Batch size must be 1..1000 and delay 0..60")
     if args.output.suffix.lower() != ".xlsx" or args.output.exists():
         parser.error("Choose a new .xlsx output path; existing files are never overwritten")
@@ -267,6 +271,8 @@ def main():
     data.Name = "Jumia Data"
     print(f"Loaded {len(rows)-1:,} listings. Keep the new Excel window in front "
           "during keyboard entry. Ctrl+C in the terminal stops the workflow.", flush=True)
+    if args.entry == "keyboard":
+        time.sleep(args.focus_wait)
     enter_data(app, data, rows, args.entry, args.batch_size, args.delay)
     analyze(app, book, data, rows)
     book.SaveAs(str(args.output.resolve()), FileFormat=51)
