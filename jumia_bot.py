@@ -3,6 +3,7 @@ Requires Windows desktop Excel 2021/365 and pywin32. No network services.
 """
 import argparse
 import csv
+from contextlib import contextmanager
 import hashlib
 import os
 import time
@@ -33,6 +34,75 @@ def raw_equal(actual, expected):
     return actual is not None and tuple(tuple("" if v is None else v for v in row)
                                        for row in actual) == tuple(map(tuple, expected))
 
+def cell_mismatches(actual, expected, first=1):
+    """Return exact cell coordinates and values, keeping whitespace and types."""
+    if actual is None or len(actual) != len(expected):
+        raise RuntimeError("Excel returned an unexpected range shape")
+    result = []
+    for i, (got, want) in enumerate(zip(actual, expected), first):
+        if len(got) != len(want):
+            raise RuntimeError(f"Excel returned an unexpected range width at row {i}")
+        for j, (a, b) in enumerate(zip(got, want), 1):
+            if ("" if a is None else a) != b:
+                result.append((i, j, b, a))
+    return result
+
+def mismatch_message(mismatches):
+    return "; ".join(
+        f"{chr(64+j)}{i} ({HEADERS[j-1]}): expected {want!r}, got {got!r}"
+        for i, j, want, got in mismatches[:5]
+    )
+
+@contextmanager
+def typing_settings(app):
+    """Temporarily suppress Excel's automatic text changes; restore on exit."""
+    saved = []
+    try:
+        targets = [(app, "EnableAutoComplete")]
+        try:
+            ac = app.AutoCorrect
+            targets += [(ac, attr) for attr in (
+                "ReplaceText", "CorrectSentenceCap", "CorrectTwoInitialCaps",
+                "CorrectDays", "CorrectCapsLock")]
+        except Exception:
+            print("Warning: AutoCorrect settings unavailable.", flush=True)
+        for obj, attr in targets:
+            try:
+                before = getattr(obj, attr)
+                setattr(obj, attr, False)
+                saved.append((obj, attr, before))
+            except Exception:
+                print(f"Warning: could not disable {attr}.", flush=True)
+        yield
+    finally:
+        for obj, attr, before in reversed(saved):
+            try:
+                setattr(obj, attr, before)
+            except Exception:
+                print(f"Warning: restore Excel setting {attr} manually.", flush=True)
+
+def repair_row(sheet, keyboard, row, index, attempts=2):
+    """Verify after each row and retype only mismatching cells, never paste."""
+    target = sheet.Range(sheet.Cells(index, 1), sheet.Cells(index, len(row)))
+    for attempt in range(attempts+1):
+        keyboard.check()
+        mismatches = cell_mismatches(target.Value2, [row], index)
+        if not mismatches:
+            return
+        message = mismatch_message(mismatches)
+        if attempt == attempts:
+            raise RuntimeError("Raw verification failed after keyboard retries: " + message)
+        print(f"Keyboard retry {attempt+1}/{attempts}: {message}", flush=True)
+        for i, j, want, got in mismatches:
+            keyboard.check()
+            sheet.Cells(i, j).Select()
+            keyboard.key(0x2E)  # Delete before F2: never append to old text.
+            if want:
+                keyboard.key(0x71)
+                keyboard.type_text(cell_text(want))
+            keyboard.key(0x0D)
+    raise AssertionError("Unreachable")
+
 def formulas(row=2):
     def price(col):
         cell = f"{col}{row}"
@@ -55,8 +125,8 @@ def formulas(row=2):
 def verify_rows(sheet, rows, first=1):
     target = sheet.Range(sheet.Cells(first, 1), sheet.Cells(first+len(rows)-1, 11))
     if not raw_equal(target.Value2, rows):
-        raise RuntimeError(f"Raw verification failed at rows {first}–{first+len(rows)-1}. "
-                           "Analysis has not started. Resume from the last saved checkpoint.")
+        raise RuntimeError("Raw verification failed: " + mismatch_message(
+            cell_mismatches(target.Value2, rows, first)))
     # Only explicitly generated control-character formulas are permitted.
     if target.HasFormula != False:
         expected = {(i, j): control_formula(v)
@@ -81,7 +151,6 @@ def verify_rows(sheet, rows, first=1):
 def enter_data(app, book, sheet, progress, rows, completed, wpm, checkpoint_every, focus_wait):
     # COM prepares formatting/navigation, never writes raw cell values.
     sheet.Activate()
-    app.EnableAutoComplete = False
     if completed < len(rows):
         sheet.Range(sheet.Cells(completed+1, 1), sheet.Cells(len(rows), 11)).NumberFormat = "@"
         for i, row in enumerate(rows[completed:], completed+1):
@@ -98,6 +167,7 @@ def enter_data(app, book, sheet, progress, rows, completed, wpm, checkpoint_ever
         keyboard.check()
         sheet.Cells(i, 1).Select()
         keyboard.type_row(rows[i-1])
+        repair_row(sheet, keyboard, rows[i-1], i)
         if i % checkpoint_every == 0 or i == len(rows):
             verify_rows(sheet, rows[completed:i], completed+1)
             progress.Range("B2").Value2 = i
@@ -292,8 +362,9 @@ def main():
           f"Keystroke-only estimate: {keys*character_interval(args.wpm)/3600:.1f} hours, "
           "plus Excel and checkpoint overhead.", flush=True)
     try:
-        enter_data(app, book, data, progress, rows, completed, args.wpm,
-                   args.checkpoint_every, args.focus_wait)
+        with typing_settings(app):
+            enter_data(app, book, data, progress, rows, completed, args.wpm,
+                       args.checkpoint_every, args.focus_wait)
         analyze(app, book, data, rows)
         if output.exists():
             raise RuntimeError("Output now exists; refusing to overwrite it")

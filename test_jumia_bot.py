@@ -2,7 +2,7 @@ import csv
 import tempfile
 import unittest
 from pathlib import Path
-from jumia_bot import HEADERS, read_data, raw_equal, formulas
+from jumia_bot import HEADERS, read_data, raw_equal, formulas, cell_mismatches, mismatch_message, repair_row, typing_settings
 from keyboard_entry import character_interval, control_formula, cell_text, Keyboard
 
 class JumiaTests(unittest.TestCase):
@@ -51,6 +51,62 @@ class JumiaTests(unittest.TestCase):
         self.assertTrue(raw_equal((("001", None),), [["001", ""]]))
         self.assertFalse(raw_equal(((1, None),), [["001", ""]]))
         self.assertFalse(raw_equal(None, [["001"]]))
+
+    def test_mismatch_coordinates_and_exact_whitespace(self):
+        expected = [["001", "A  B", "4"]]
+        actual = (("001", "A B", 4),)
+        differences = cell_mismatches(actual, expected, 103)
+        self.assertEqual(differences, [(103, 2, "A  B", "A B"), (103, 3, "4", 4)])
+        self.assertIn("B103 (Product Name): expected 'A  B', got 'A B'", mismatch_message(differences))
+
+    def test_repair_retypes_only_wrong_cell(self):
+        class Sheet:
+            def __init__(self):
+                self.values = ["001", "A B"]
+                self.selected = None
+                self.selections = []
+            def Cells(self, i, j):
+                sheet = self
+                class Cell:
+                    def Select(self):
+                        sheet.selected = j
+                        sheet.selections.append((i, j))
+                return Cell()
+            def Range(self, a, b):
+                return self
+            @property
+            def Value2(self):
+                return (tuple(self.values),)
+        class Keys:
+            def __init__(self, sheet):
+                self.sheet = sheet
+                self.events = []
+            def check(self): pass
+            def key(self, vk):
+                self.events.append(vk)
+                if vk == 0x2E:
+                    self.sheet.values[self.sheet.selected-1] = ""
+            def type_text(self, text):
+                self.events.append(text)
+                self.sheet.values[self.sheet.selected-1] = text[1:]
+        sheet = Sheet()
+        keys = Keys(sheet)
+        repair_row(sheet, keys, ["001", "A  B"], 103)
+        self.assertEqual(sheet.selections, [(103, 2)])
+        self.assertEqual(keys.events, [0x2E, 0x71, "'A  B", 0x0D])
+
+    def test_typing_settings_restored_on_error(self):
+        from types import SimpleNamespace
+        attrs = dict(ReplaceText=True, CorrectSentenceCap=True, CorrectTwoInitialCaps=True,
+                     CorrectDays=True, CorrectCapsLock=True)
+        app = SimpleNamespace(EnableAutoComplete=True, AutoCorrect=SimpleNamespace(**attrs))
+        with self.assertRaises(RuntimeError):
+            with typing_settings(app):
+                self.assertFalse(app.EnableAutoComplete)
+                self.assertFalse(app.AutoCorrect.ReplaceText)
+                raise RuntimeError("stop")
+        self.assertTrue(app.EnableAutoComplete)
+        self.assertTrue(app.AutoCorrect.ReplaceText)
 
     def test_formula_layout(self):
         f = formulas(12)
