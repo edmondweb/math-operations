@@ -233,6 +233,7 @@ def main():
     parser.add_argument("--focus-wait", type=float, default=10)
     parser.add_argument("--checkpoint-every", type=int, default=25)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--active", action="store_true", help="Type into an already open, unsaved blank Excel workbook")
     args = parser.parse_args()
     if not 1 <= args.wpm <= 300 or not 1 <= args.checkpoint_every <= 1000 or not 0 <= args.focus_wait <= 60:
         parser.error("WPM must be 1..300, checkpoint rows 1..1000, focus wait 0..60")
@@ -245,9 +246,20 @@ def main():
     output = args.output.resolve()
     partial = output.with_name(output.stem + ".partial.xlsx")
     digest = hashlib.sha256(args.csv.read_bytes()).hexdigest()
+    if args.active and args.resume:
+        parser.error("--active and --resume cannot be combined")
     if partial.exists() != args.resume:
         parser.error("Use --resume for an existing partial workbook; otherwise choose a new output path")
-    app = win32com.client.DispatchEx("Excel.Application")
+    if args.active:
+        app = win32com.client.GetActiveObject("Excel.Application")
+        book = app.ActiveWorkbook
+        if book is None or book.Path or book.Worksheets.Count != 1:
+            parser.error("--active requires one unsaved, blank Excel worksheet")
+        active = book.ActiveSheet
+        if active.UsedRange.Count != 1 or active.Range("A1").Value2 is not None:
+            parser.error("Active worksheet is not blank; existing data will not be overwritten")
+    else:
+        app = win32com.client.DispatchEx("Excel.Application")
     app.Visible = True
     if args.resume:
         book = app.Workbooks.Open(str(partial), UpdateLinks=0, ReadOnly=False)
@@ -263,7 +275,8 @@ def main():
         if completed:
             verify_rows(data, rows[:completed])
     else:
-        book = app.Workbooks.Add()
+        if not args.active:
+            book = app.Workbooks.Add()
         data = book.Worksheets(1)
         data.Name = "Jumia Data"
         progress = book.Worksheets.Add(After=data)
@@ -274,7 +287,7 @@ def main():
         completed = 0
         book.SaveAs(str(partial), FileFormat=51)
     remaining = rows[completed:]
-    keys = sum(len(cell_text(v))+1 for row in remaining for v in row)
+    keys = sum(len(cell_text(v))+2 for row in remaining for v in row)
     print(f"{len(remaining):,} rows remaining; {args.wpm:g} WPM. "
           f"Keystroke-only estimate: {keys*character_interval(args.wpm)/3600:.1f} hours, "
           "plus Excel and checkpoint overhead.", flush=True)
