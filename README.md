@@ -42,45 +42,56 @@ Local calculator functions: sum, average, mean, min, max, round, abs, sqrt, medi
 
 Run local tests: `python -m unittest -v test_excel_bot.py`.
 
-## Automated Jumia workflow
+## Automated Jumia typing workflow (70 WPM)
 
-The new `jumia_bot.py` runs a complete staged workflow in a separate visible Excel instance. The original generic GUI remains available.
+The new `jumia_bot.py` types the CSV into a visible desktop Excel worksheet using individual Windows Unicode keyboard events. No raw dataset cells are filled by clipboard paste or direct COM value assignment. Excel COM is used to prepare and navigate the sheet, check entered data, save checkpoints, and perform the later mathematical analysis. The original generic GUI remains available separately.
 
-### Run on Windows
+### Windows setup
 
-Install desktop Excel 2021 or Microsoft 365 and Python 3.10+. Copy the supplied `jumia.csv` into this repository directory (the full dataset is deliberately not published in this public repository). Then run in Git Bash, PowerShell or CMD:
+Install desktop Excel 2021 or Microsoft 365 and Python 3.10+. Copy the supplied `jumia.csv` into this repository directory (the full dataset is deliberately not published in this public repository).
 
 ```bash
 python -m pip install -r requirements.txt
 python jumia_bot.py jumia.csv
 ```
 
-Excel opens a new workbook. Within the five-second grace period, bring the Excel window to the foreground and leave it focused. The bot enters the header and records into A1:K15297 for the supplied file. It uses keyboard-driven clipboard paste in small batches (25 rows by default), not simulated character-by-character keystrokes. Rows containing quotes, line breaks, formula-like prefixes or surrounding whitespace are inserted as literal text via COM to prevent corruption. Every batch and the final complete raw range are verified against the CSV; a mismatch stops the workflow before analysis. The clipboard is overwritten during keyboard entry.
-
-For more visible, slower entry or a reliable direct-Excel alternative:
+This opens a new Excel workbook. To use an already-open, unsaved blank workbook instead, run:
 
 ```bash
-python jumia_bot.py jumia.csv --batch-size 1 --delay 0.25 --focus-wait 10
-python jumia_bot.py jumia.csv --entry rows --batch-size 50 --delay 0.05
+python jumia_bot.py jumia.csv --active
 ```
 
-The second command uses COM instead of keyboard paste. Choose an unused output path with `--output another_analysis.xlsx` if the default exists. The bot never overwrites an existing output file. If interrupted, discard the partial unsaved workbook and restart. The source CSV is never edited.
+The active workbook must contain one blank sheet, to avoid overwriting existing data. Bring Excel to the foreground during the default 10-second grace period and leave it focused. The bot uses F2, individual Unicode character keystrokes, Tab and Enter, and targets 70 WPM (350 characters per minute; about 0.1714 seconds per character/key). It also types a literal-text prefix where needed to protect IDs and text from Excel's automatic interpretation.
 
-### Operations (only after all raw data is verified)
+The supplied CSV has 15,296 data records and 11 columns, totaling 168,267 cells including headers and approximately 2.5 million characters. Typing the raw characters alone takes about 119.3 hours at 70 WPM. Including text prefixes and navigation, expect about 143 hours of scheduled keystrokes, plus Excel overhead. This is not a quick bulk-import mode.
 
-- Raw 11 columns remain unchanged, as text; derived numeric columns L:U use Excel formulas.
-- Parse EGP prices, percentages, ratings and review/verified-rating counts. For price ranges use the lower endpoint, and flag them; estimated savings from different endpoints may not represent an actual SKU-level saving.
-- Calculate price savings, calculated discount, and missing review indicators. Unknown review counts remain blank. Zero ratings are excluded from rated averages.
-- Summary: listing and distinct ID counts, duplicates, distinct known brands and sellers, category count, mean/median/min/max price, mean discounts and rated scores, known review counts and parsing exceptions.
-- Category Analysis: counts, average lower price, average reported discount, average rated score and summed known counts; horizontal bar chart.
-- Format columns, freeze the header, add filters, calculate formulas and reconcile listing and category totals before saving `jumia_analysis.xlsx`.
+Six product-name cells in the actual CSV contain embedded CR/LF or Tab characters. These are entered via individually typed Excel text-construction formulas using CHAR(13), CHAR(10) or CHAR(9) so their evaluated cell values reproduce the exact original strings; other cells are entered as literal text. Formulas are not pasted or assigned through COM during raw data entry. Every block is verified against the original CSV before a checkpoint is saved. Any mismatch stops before analysis. Unicode events and Excel's text-entry behavior require Windows integration testing.
 
-The supplied CSV has 15,296 listings, 11 source fields, 295 current-price ranges, 165 original-price ranges, 160 "See More Offers" entries and 17 category labels. Repeated product IDs are retained; listing totals and distinct product IDs are separate. The review total combines reviews and verified ratings as reported at listing level, so it is not a count of unique reviewers.
+### Pause and resume
 
-### Testing
+Hold F8 to stop, or switch away from Excel to trigger the foreground guard. Close the partial workbook WITHOUT saving unverified edits and restart with:
+
+```bash
+python jumia_bot.py jumia.csv --resume
+```
+
+The checkpoint `jumia_analysis.partial.xlsx` records the CSV SHA-256 and the number of verified rows in a hidden Bot Progress sheet. It is saved every 25 rows by default. The original CSV must remain unchanged. The last unverified rows are retyped from the saved checkpoint. A failed or interrupted analysis is also retried from the saved checkpoint; do not save the unsaved partial analysis. Choose a new output with `--output another.xlsx` if the final workbook already exists. Existing final files are never intentionally overwritten.
+
+Options: `--focus-wait 20`, `--checkpoint-every 10`, `--wpm 70`. The default is 70 WPM. The keyboard guard checks Excel's foreground window before each keyboard event; do not interact with the worksheet while it runs.
+
+### Operations (only after raw entry verification)
+
+- Preserve the original 11 source columns and add Excel formulas for numeric EGP prices, percentages, ratings, reviews, savings and discount flags.
+- Use the lower endpoint for price ranges, flag ranges, and leave unknown review counts blank. Zero ratings are excluded from average rated score.
+- Generate listing counts, distinct IDs, duplicate counts, distinct brands and sellers, category count, mean/median/min/max prices, average discounts and ratings, known review counts, and parse exceptions.
+- Create category statistics and a chart, format columns, freeze headers, add filters, and reconcile totals before saving `jumia_analysis.xlsx`.
+
+The source CSV stays local. Price-range savings are indicative, and listing-level counts do not represent unique reviewers.
+
+### Tests
 
 ```bash
 python -m unittest -v test_jumia_bot.py
 ```
 
-The tests exercise the CSV parser, batching, raw data checks and formula construction without Excel. Live keyboard entry, Excel COM and recalculation require manual Windows testing. If the clipboard paste cannot be verified, use the explicit `--entry rows` fallback. No data is uploaded by the bot.
+Tests cover the CSV parser, rate conversion, control-character formula generation and raw data comparison. Live Excel and keyboard typing must be tested on Windows. Start with a small copy of the CSV containing the same headers and a few rows, using a separate output filename.
