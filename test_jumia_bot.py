@@ -2,7 +2,8 @@ import csv
 import tempfile
 import unittest
 from pathlib import Path
-from jumia_bot import HEADERS, read_data, keyboard_safe, entry_batches, raw_equal, formulas
+from jumia_bot import HEADERS, read_data, raw_equal, formulas
+from keyboard_entry import character_interval, control_formula, cell_text, Keyboard
 
 class JumiaTests(unittest.TestCase):
     def test_csv_preserves_embedded_newline(self):
@@ -21,18 +22,30 @@ class JumiaTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 read_data(path)
 
-    def test_keyboard_safety(self):
-        self.assertTrue(keyboard_safe(["name", "EGP 1,200.00", "20%", "العربية"]))
-        for value in ['=1+1', 'a\nb', 'a\tb', 'a"b', ' a', "'a"]:
-            self.assertFalse(keyboard_safe([value]))
+    def test_default_rate(self):
+        self.assertAlmostEqual(character_interval(), 60/350)
+        with self.assertRaises(ValueError):
+            character_interval(0)
 
-    def test_order_and_batch_limits(self):
-        rows = [["a"], ["b"], ['c"d'], ["e"], ["f"], ["g"]]
-        result = list(entry_batches(rows, 2, True))
-        self.assertEqual([i for i, _, _ in result], [1, 3, 4, 6])
-        self.assertEqual([v for _, block, _ in result for v in block], rows)
-        self.assertEqual([k for _, _, k in result], [True, False, True, True])
-        self.assertTrue(all(not key for _, _, key in entry_batches(rows, 2, False)))
+    def test_literal_typing(self):
+        self.assertEqual(cell_text("00123"), "'00123")
+        self.assertEqual(cell_text("=1+1"), "'=1+1")
+        self.assertEqual(cell_text(""), "")
+        self.assertEqual(cell_text("العربية"), "'العربية")
+        self.assertIsNone(control_formula('He said "yes"'))
+
+    def test_embedded_controls(self):
+        self.assertEqual(control_formula('a"b\r\nc\td'),
+                         '="a""b"&CHAR(13)&CHAR(10)&"c"&CHAR(9)&"d"')
+
+    def test_keyboard_row_order(self):
+        class Fake:
+            def __init__(self): self.events = []
+            def key(self, vk): self.events.append(vk)
+            def type_text(self, text): self.events.append(text)
+        fake = Fake()
+        Keyboard.type_row(fake, ["001", "name", ""])
+        self.assertEqual(fake.events, [0x71, "'001", 9, 0x71, "'name", 9, 0x2E, 13])
 
     def test_raw_comparison(self):
         self.assertTrue(raw_equal((("001", None),), [["001", ""]]))
